@@ -1,0 +1,3 @@
+[submodule "pcmos386v501"]
+	path = pcmos386v501
+	url = git@github.com:roelandjansen/pcmos386v501.git
