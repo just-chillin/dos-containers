@@ -300,3 +300,28 @@ runtime/heap allocator defaults versus whatever the mTCP project's own
 official DOS binaries are built and tested against, but that's speculation,
 not a confirmed diagnosis. Worth revisiting if a future program's shutdown
 behavior looks less clean than this one's did.
+
+## Real internet access, and the TLS wall (or lack thereof)
+
+`guestfwd` (above) is only needed to reach services on the Mac's own
+loopback. Genuine outbound internet access needs no special QEMU config at
+all — SLIRP's default NAT-out behavior already handles it — but **does**
+need a `NAMESERVER` line in the runtime `.cfg` (the `IPADDR`/`GATEWAY`
+config alone has no DNS resolver configured). SLIRP provides a built-in DNS
+forwarder at **`10.0.2.3`** (a third reserved address in the same family as
+the `10.0.2.2` gateway — don't confuse the two).
+
+**mTCP has no TLS/SSL support anywhere in its codebase** (confirmed by
+grepping the full source tree) — expected, for a minimal real-mode DOS
+stack. The interesting part is that this barely matters in practice:
+`HTGET.EXE http://google.com/` gets a real `301` to `http://www.google.com/`
+(not straight to `https://`), and fetching *that* gets a genuine
+`Server return code: 200 OK` with **15,037 bytes** of the actual, current,
+Closure-compiled-JS-heavy Google homepage — plain HTTP still works for at
+least this endpoint, no HTTPS enforcement hit. So a client with zero crypto
+support, built for an OS from 1993, can still successfully fetch a live 2026
+website. `-o <file>` (before the URL, not after — matches the usage string's
+`htget [options] <URL>` ordering, argument-order-sensitive despite looking
+like it shouldn't be) saves the response instead of dumping it to the
+console, which is the only sane way to look at 15KB of minified JS on an
+80x25 text console anyway.
