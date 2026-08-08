@@ -17,7 +17,15 @@ MONITOR_SOCK  := /tmp/qemu-monitor.sock
 # guest-side port-forwarding config. iobase/irq here MUST match the packet
 # driver load command in the guest: NE2000.COM 0x60 9 0x300 (int60h, IRQ9,
 # I/O 0x300) -- see `make net-load-driver`.
-NET_FLAGS     := -netdev user,id=net0,hostfwd=tcp::8080-:80 \
+#
+# guestfwd is the reverse direction: a guest program connecting to
+# 10.0.2.100:80 gets proxied (via `nc`, spawned fresh per connection) to
+# whatever's listening on the Mac's localhost:8765. NOT 10.0.2.2 -- that's
+# SLIRP's own virtual gateway address and is reserved; 10.0.2.100 is just an
+# unused address on the guest-visible /24 that guestfwd claims for itself.
+# This is set at -netdev creation time, so it can't be hot-added via the
+# monitor -- changing the target port means a QEMU restart.
+NET_FLAGS     := -netdev user,id=net0,hostfwd=tcp::8080-:80,guestfwd=tcp:10.0.2.100:80-cmd:nc\ localhost\ 8765 \
                   -device ne2k_isa,netdev=net0,iobase=0x300,irq=9
 
 # Agent-terminal serial sockets. QEMU's Nth -serial becomes COM(N) as PC-MOS

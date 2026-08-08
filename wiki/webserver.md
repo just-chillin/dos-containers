@@ -239,3 +239,64 @@ itself compiled from source in the same session.
 **Not built** (genuine v2 ideas, not blockers): concurrent multi-client
 handling (currently one connection at a time), real file serving from disk
 instead of a canned response, request routing, keep-alive/HTTP/1.1.
+
+## The reverse direction: DOS fetching from the Mac
+
+`hostfwd` (above) only goes one way — guest listens, host connects in. To
+have the guest *initiate* a connection out to a service running on the Mac,
+QEMU's user-mode networking needs a **`guestfwd`** rule instead, which
+proxies guest-initiated connections to an arbitrary host-side command.
+
+```
+-netdev user,id=net0,...,guestfwd=tcp:10.0.2.100:80-cmd:nc\ localhost\ 8765
+```
+
+- **`10.0.2.100`, not `10.0.2.2`** — `10.0.2.2` is SLIRP's own virtual
+  gateway address and is reserved; QEMU rejects it as a `guestfwd` target
+  with `Conflicting/invalid host:port in guest forwarding rule`. Any other
+  unused address on the guest-visible `/24` works; `10.0.2.100` was picked
+  arbitrarily.
+- The `cmd:` value is a real shell command, spawned fresh per connection,
+  with the guest's TCP stream wired to its stdin/stdout. `nc localhost 8765`
+  proxies straight to a plain `python3 -m http.server 8765` running on the
+  Mac — no custom glue needed on the host side at all.
+- This is set at `-netdev` creation time, same as `hostfwd` — not
+  hot-addable via the monitor, a QEMU restart is required to change it.
+
+**Client**: mTCP ships a real, ready-to-use HTTP client, `APPS/HTGET` — no
+code needed, just build it. It uses `-ml` (large memory model) in its own
+`MAKEFILE`, unlike `httpsrv`'s `-mc` — **Watcom object files built with
+different memory models can't be linked together**, so TCPLIB had to be
+compiled a second time from the same source, once per model
+(`build/httpsrv/` vs `build/htget/`). Otherwise identical build recipe to
+`httpsrv` above, substituting `HTGET.CPP`/`HTGET.CFG` and htget's own flag
+set (`-oh -ok -ot -s -oa -ei -zp2 -zpw -we -ob -ol+ -oi+`, from its
+`MAKEFILE`).
+
+Deployed `HTGET.EXE` + a runtime `HTGET.CFG` (same `PACKETINT`/`IPADDR`/
+`GATEWAY` format as `httpsrv.mtcp.cfg`, since both are just mTCP stack
+config, not program-specific) via mtools, same as everything else. Real
+mistake made and fixed: forgot the runtime `HTGET.CFG` on the first attempt
+— `HTGET.EXE` failed immediately with `Config file 'C:\HTGET.CFG' not
+found`, a clean, honest error, not a hang or crash.
+
+**Verified working**: `HTGET.EXE http://10.0.2.100/` returned
+`Server return code: 200 OK` and printed the Mac server's actual HTML body
+on the guest console, confirming the round trip: DOS → packet driver →
+QEMU NE2000 emulation → SLIRP → `guestfwd` → `nc` → Python's
+`http.server` → back the same way.
+
+**One real, unresolved oddity**: after printing the fetched content,
+`HTGET.EXE` printed `End: heap is corrupted!` before returning to a clean
+prompt. This is not specific to anything built in this session — it's
+mTCP's own `Utils::endStack()` (`TCPLIB/UTILS.CPP`), which unconditionally
+runs Watcom's `_heapchk()` on every app's shutdown path and prints exactly
+this message if it fails. It fires *after* all real work is done (content
+already fetched and displayed, network already torn down) and the process
+still returns cleanly to `C:\` — functionally harmless in this run, but a
+genuine signal, not nothing. Not yet root-caused; a reasonable first guess
+is something specific to this from-source Apple Silicon Watcom build's C
+runtime/heap allocator defaults versus whatever the mTCP project's own
+official DOS binaries are built and tested against, but that's speculation,
+not a confirmed diagnosis. Worth revisiting if a future program's shutdown
+behavior looks less clean than this one's did.
