@@ -15,6 +15,16 @@ After a fresh clone:
 git submodule update --init
 ```
 
+## Wiki
+
+Deeper operational knowledge lives in [`wiki/`](wiki/README.md): PC-MOS's own
+command set and INT D4h API, CONFIG.SYS/SMPSIZE internals, the multitasking
+model (ADDTASK/SWITCH/MOS MAP), disk-image internals and the mtools
+write-lock/writeback-cache traps, building DOS programs on this host (nasm
+today, Open Watcom for anything needing real C), the from-scratch install
+flow, and the eval-copy timeout. The Gotchas section below is the quick
+reference; the wiki has the full "why" and the exact commands.
+
 ## Makefile targets
 
 | Target | What it does |
