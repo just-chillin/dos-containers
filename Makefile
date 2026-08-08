@@ -11,6 +11,15 @@ HDD_SIZE      := 500M
 
 MONITOR_SOCK  := /tmp/qemu-monitor.sock
 
+# QEMU-emulated ISA NE2000 NIC + user-mode networking. hostfwd exposes the
+# guest's port 80 as localhost:8080 on the Mac, so a DOS program listening
+# on port 80 (see wiki/webserver.md) is reachable from the host without any
+# guest-side port-forwarding config. iobase/irq here MUST match the packet
+# driver load command in the guest: NE2000.COM 0x60 9 0x300 (int60h, IRQ9,
+# I/O 0x300) -- see `make net-load-driver`.
+NET_FLAGS     := -netdev user,id=net0,hostfwd=tcp::8080-:80 \
+                  -device ne2k_isa,netdev=net0,iobase=0x300,irq=9
+
 # Agent-terminal serial sockets. QEMU's Nth -serial becomes COM(N) as PC-MOS
 # sees it (first = COM1/0x3F8, second = COM2/0x2F8), matching the
 # DEVICE=$SERIAL.SYS /AD=03F8,IN=4/AD=02F8,IN=3 line in CONFIG.SYS.
@@ -29,7 +38,8 @@ TMUX_ROWS     := 25
 .PHONY: run-floppy hdd swap-main swap-aux monitor clean \
         run-curses run-hdd tmux-attach tmux-read tmux-send tmux-kill screenshot \
         run-hdd-agents term1-attach term1-read term1-send term1-kill \
-        term2-attach term2-read term2-send term2-kill terms-kill
+        term2-attach term2-read term2-send term2-kill terms-kill \
+        run-hdd-net net-load-driver
 
 # Boot with the Cocoa GUI display, full screen.
 # No -snapshot: writes from the guest persist directly to $(FLOPPY_MAIN)
@@ -104,6 +114,28 @@ run-hdd-agents: hdd
 			-chardev socket,id=term2,path=$(TERM2_SOCK),server=on,wait=off \
 			-serial chardev:term1 -serial chardev:term2'
 	$(TMUX) set-option -t $(TMUX_SESSION) window-size manual
+
+# Same as run-hdd-agents, but also attaches a QEMU-emulated NE2000 NIC with
+# user-mode networking (see NET_FLAGS above). This is the target to use for
+# anything that needs the guest to reach the network, e.g. the webserver in
+# wiki/webserver.md. Combined with the agent-terminal ports rather than kept
+# as a separate opt-in target: this project's actual trajectory is "one
+# PC-MOS instance, driven by multiple agents, with network access", so
+# there's little reason to keep maintaining a networkless variant in lockstep.
+run-hdd-net: hdd
+	$(TMUX) new-session -d -s $(TMUX_SESSION) -x $(TMUX_COLS) -y $(TMUX_ROWS) \
+		'LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 $(QEMU) -hda $(HDD) -boot c -display curses -monitor unix:$(MONITOR_SOCK),server,nowait \
+			-chardev socket,id=term1,path=$(TERM1_SOCK),server=on,wait=off \
+			-chardev socket,id=term2,path=$(TERM2_SOCK),server=on,wait=off \
+			-serial chardev:term1 -serial chardev:term2 \
+			$(NET_FLAGS)'
+	$(TMUX) set-option -t $(TMUX_SESSION) window-size manual
+
+# Load the NE2000 packet driver in the guest's currently-visible console
+# (task 0). Must match NET_FLAGS' iobase/irq. Run this once per boot, after
+# NE2000.COM has been copied to C:\ (see wiki/webserver.md).
+net-load-driver:
+	$(TMUX) send-keys -t $(TMUX_SESSION) "C:\\NE2000.COM 0x60 9 0x300" Enter
 
 tmux-attach:
 	$(TMUX) attach -t $(TMUX_SESSION)
