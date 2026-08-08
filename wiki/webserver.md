@@ -124,24 +124,63 @@ NE2000.COM 0x60 9 0x300
 (software interrupt 0x60, IRQ 9, I/O base 0x300 — matches both the QEMU
 device flags above and `PACKETINT 0x60` in the runtime config).
 
-## Build recipe (once Open Watcom is built)
+## Build recipe — VERIFIED WORKING end-to-end
 
+Open Watcom finished building; this recipe was actually run and produced a
+working `HTTPSRV.EXE` that served real HTTP responses to `curl` on the host.
+Two real bugs hit and fixed along the way, both easy to hit again if this is
+ever rebuilt from a slightly different starting point:
+
+**Bug 1 — macro quoting.** `CFG_H` gets used inside mTCP's headers as
+`#include CFG_H`, so the macro's *value* needs to include literal quote
+characters (`"httpsrv.cfg"`, not `httpsrv.cfg`) or the preprocessor sees a
+bare unquoted `#include` target and fails with `E054: invalid #include
+directive`. Passing `-DCFG_H="httpsrv.cfg"` through `bash -c`/`eval` strips
+the quotes before `wpp` ever sees them. Fix: single-quote the whole argument
+in the shell so the double quotes survive into argv literally —
+`'-DCFG_H="httpsrv.cfg"'` — and don't route it through `eval`.
+
+**Bug 2 — this Watcom build emits `.o`, not `.obj`.** `wlink`'s `file *.obj`
+glob (straight from mTCP's own `SAMPLE/MAKEFILE`) then matches nothing.
+Fix: rename `*.o` → `*.obj` before linking (or just list the actual `.o`
+files explicitly, comma-separated — `wlink`'s `file` directive doesn't
+handle a bare space-separated argv list from shell glob expansion well
+either way, comma-separation is the reliable form).
+
+```bash
+export WATCOM=~/repos/open-watcom-v2/rel
+export PATH=$PATH:$WATCOM/armo64
+export INCLUDE=$WATCOM/h
+export LIB=$WATCOM/lib286
+
+TCP_H=~/repos/mTCP/src/TCPINC
+TCP_C=~/repos/mTCP/src/TCPLIB
+COMMON_H=~/repos/mTCP/src/INCLUDE
+
+# TCPLIB, once
+for f in packet arp eth ip tcp tcpsockm udp utils dns timer trace; do
+  wpp "$TCP_C/$f.cpp" -0 -mc '-DCFG_H="httpsrv.cfg"' -oh -os -s -zp2 -zpw -we \
+      "-i=$TCP_H" "-i=$COMMON_H"
+done
+wasm -0 -mc "$TCP_C/ipasm.asm"
+
+# our server
+wpp httpsrv.cpp -0 -mc '-DCFG_H="httpsrv.cfg"' -oh -os -s -zp2 -zpw -we \
+    "-i=$TCP_H" "-i=$COMMON_H"
+
+# link (rename .o -> .obj first if this build emits .o)
+for f in *.o; do mv "$f" "${f%.o}.obj"; done
+wlink system dos option map option eliminate option stack=4096 \
+    name httpsrv.exe file arp.obj,dns.obj,eth.obj,httpsrv.obj,ip.obj,ipasm.obj,\
+packet.obj,tcp.obj,tcpsockm.obj,timer.obj,trace.obj,udp.obj,utils.obj
 ```
-cd <tcplib source dir, ~/repos/mTCP/src/TCPLIB>
-wpp <name>.cpp -0 -mc -DCFG_H="<path to>/httpsrv.cfg" -oh -os -s -zp2 -zpw -we -i=../TCPINC -i=../INCLUDE
-```
-for each of: `packet arp eth ip tcp tcpsockm udp utils dns timer trace` (the
-TCPLIB object list from `APPS/SAMPLE/MAKEFILE`), plus:
-```
-wasm -0 -mc ipasm.asm
-wpp httpsrv.cpp -0 -mc -DCFG_H="httpsrv.cfg" -oh -os -s -zp2 -zpw -we -i=<TCPINC> -i=<INCLUDE>
-wlink system dos option map option eliminate option stack=4096 name httpsrv.exe file *.obj
-```
-`-mc` (compact memory model) matches SAMPLE's `MAKEFILE` — mTCP's buffers
-need more than tiny/small model allows. The full object list and exact
-flags are also just sitting in `~/repos/mTCP/src/APPS/SAMPLE/MAKEFILE` as a
-working reference if anything above needs double-checking against a
-newer/different mTCP release.
+
+Result: `httpsrv.exe`, 70014 bytes, valid MS-DOS executable. `-mc` (compact
+memory model) matches SAMPLE's `MAKEFILE` — mTCP's buffers need more than
+tiny/small model allows. Both compile passes were clean (`no warnings, no
+errors`) on the first attempt once the quoting was fixed — the earlier
+prep work (reading the real `TCP.H`/`TCPSOCKM.H` headers before writing any
+code) paid off completely; zero API-mismatch fixes were needed.
 
 ## `src/httpsrv.cpp`
 
@@ -171,25 +210,32 @@ concurrent multi-client handling (track an array of `TcpSocket*` instead of
 one), basic request routing beyond "return the same page for everything",
 keep-alive / HTTP/1.1.
 
-## What's left to do (the actual integration step)
+## Status: DONE, verified end-to-end
 
-Done: QEMU networking flags added and live (`run-hdd-net`), packet driver
-deployed and confirmed loading correctly in the guest, host-side hostfwd
-path confirmed accepting connections. Remaining, strictly blocked on
-Open Watcom's build finishing (checked repeatedly this session, not ready
-yet -- `~/repos/open-watcom-v2/rel/armo64/` doesn't exist):
+Every step below actually happened, in this order, in one session:
 
-1. Confirm `wpp`/`wasm`/`wlink` exist and work (reuse the existing
-   hello-world smoke test from setting up Watcom, no need to redo it).
-2. Build TCPLIB once, then `httpsrv.cpp`, per the recipe above. Fix
-   whatever the compiler actually complains about — the API calls here were
-   written against the real headers, but this hasn't been compiled yet, so
-   treat the first build as the real verification step, not this document.
-3. Get `HTTPSRV.EXE` and `httpsrv.mtcp.cfg` (renamed to `HTTPSRV.CFG` on
-   the 8.3 guest filesystem) onto `C:\` via mtools — same pattern as
-   `TIMELOG.COM`/`NE2000.COM`, remember the write-lock rule (stop QEMU
-   first, `make tmux-kill` releases it).
-4. Boot with `make run-hdd-net`, `make net-load-driver`,
-   `SET MTCPCFG=C:\HTTPSRV.CFG`, `HTTPSRV.EXE`.
-5. From the Mac: `curl http://localhost:8080/` — that's the actual proof
-   this works, not any step before it.
+1. Open Watcom finished building; smoke test (`wcc`/`wlink` on a trivial
+   `hello.c`) confirmed the toolchain works.
+2. TCPLIB + `httpsrv.cpp` built clean per the recipe above — zero API fixes
+   needed, two build-tooling bugs fixed (macro quoting, `.o` vs `.obj`).
+3. `HTTPSRV.EXE` and `httpsrv.mtcp.cfg` (deployed as `HTTPSRV.CFG` on the
+   guest's 8.3 filesystem) copied onto `C:\` via mtools, write-lock rule
+   observed (`make tmux-kill` first).
+4. Booted with `make run-hdd-net`, `make net-load-driver` (packet driver
+   loads, reports MAC `52:54:00:12:34:56`), `SET MTCPCFG=C:\HTTPSRV.CFG`,
+   `C:\HTTPSRV.EXE` — prints `Listening on port 80. Press Ctrl-Break to
+   stop.`
+5. From the Mac: `curl -sv http://localhost:8080/` returned a genuine
+   `HTTP/1.0 200 OK` with the full canned HTML body. The guest's own console
+   simultaneously logged `Connection from 10.0.2.2:54873` — proof the
+   request actually reached the DOS program's accept loop, not some
+   shortcut in QEMU's NAT layer.
+
+A 1993 multiuser DOS kernel, running under 486-protected-mode emulation on
+Apple Silicon, served a real HTTP response over a real (emulated) NIC to a
+real `curl` process on the host, via C++ code built with a compiler that was
+itself compiled from source in the same session.
+
+**Not built** (genuine v2 ideas, not blockers): concurrent multi-client
+handling (currently one connection at a time), real file serving from disk
+instead of a canned response, request routing, keep-alive/HTTP/1.1.
