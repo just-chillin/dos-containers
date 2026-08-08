@@ -11,6 +11,12 @@ HDD_SIZE      := 500M
 
 MONITOR_SOCK  := /tmp/qemu-monitor.sock
 
+# Agent-terminal serial sockets. QEMU's Nth -serial becomes COM(N) as PC-MOS
+# sees it (first = COM1/0x3F8, second = COM2/0x2F8), matching the
+# DEVICE=$SERIAL.SYS /AD=03F8,IN=4/AD=02F8,IN=3 line in CONFIG.SYS.
+TERM1_SOCK    := /tmp/pcmos-com1.sock
+TERM2_SOCK    := /tmp/pcmos-com2.sock
+
 SCREENSHOTS_DIR := screenshots
 SCREENSHOT_PPM   := $(SCREENSHOTS_DIR)/screen.ppm
 SCREENSHOT_PNG   := $(SCREENSHOTS_DIR)/screen.png
@@ -21,7 +27,9 @@ TMUX_COLS     := 80
 TMUX_ROWS     := 25
 
 .PHONY: run-floppy hdd swap-main swap-aux monitor clean \
-        run-curses run-hdd tmux-attach tmux-read tmux-send tmux-kill screenshot
+        run-curses run-hdd tmux-attach tmux-read tmux-send tmux-kill screenshot \
+        run-hdd-agents term1-attach term1-read term1-send term1-kill \
+        term2-attach term2-read term2-send term2-kill terms-kill
 
 # Boot with the Cocoa GUI display, full screen.
 # No -snapshot: writes from the guest persist directly to $(FLOPPY_MAIN)
@@ -81,6 +89,22 @@ run-hdd: hdd
 		'LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 $(QEMU) -hda $(HDD) -boot c -display curses -monitor unix:$(MONITOR_SOCK),server,nowait'
 	$(TMUX) set-option -t $(TMUX_SESSION) window-size manual
 
+# Same as run-hdd, but adds two extra serial ports (COM1/COM2, socket-backed)
+# so a SECOND and THIRD PC-MOS task -- attached to those ports via
+# `ADDTASK mem,,,,TTTERM,1,baud` / `,,,,TTTERM,2,baud`, see
+# wiki/multi-agent-terminals.md -- can be driven independently of the main
+# console (this pcmos session) and of each other. This is what makes it
+# possible for more than one agent to drive the SAME running PC-MOS instance
+# concurrently, with no shared input stream and no keystroke collisions,
+# instead of needing separate QEMU VMs.
+run-hdd-agents: hdd
+	$(TMUX) new-session -d -s $(TMUX_SESSION) -x $(TMUX_COLS) -y $(TMUX_ROWS) \
+		'LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 $(QEMU) -hda $(HDD) -boot c -display curses -monitor unix:$(MONITOR_SOCK),server,nowait \
+			-chardev socket,id=term1,path=$(TERM1_SOCK),server=on,wait=off \
+			-chardev socket,id=term2,path=$(TERM2_SOCK),server=on,wait=off \
+			-serial chardev:term1 -serial chardev:term2'
+	$(TMUX) set-option -t $(TMUX_SESSION) window-size manual
+
 tmux-attach:
 	$(TMUX) attach -t $(TMUX_SESSION)
 
@@ -93,6 +117,34 @@ tmux-send:
 
 tmux-kill:
 	$(TMUX) kill-session -t $(TMUX_SESSION)
+
+# Agent terminals: each bridges one of run-hdd-agents' serial sockets into
+# its own tmux session via socat, so it can be read/driven with the exact
+# same capture-pane/send-keys pattern as the main console -- but it's a
+# genuinely separate serial line, so it never collides with $(TMUX_SESSION)
+# or with the other terminal. First connect (attach/read/send) auto-starts
+# the bridge if it isn't already running.
+term1-attach: ; @$(MAKE) -s _term-bridge N=1; $(TMUX) attach -t pcmos-term1
+term1-read:   ; @$(MAKE) -s _term-bridge N=1; $(TMUX) capture-pane -p -t pcmos-term1
+term1-send:   ; @$(MAKE) -s _term-bridge N=1; $(TMUX) send-keys -t pcmos-term1 "$(CMD)" Enter
+term1-kill:   ; -$(TMUX) kill-session -t pcmos-term1 2>/dev/null
+
+term2-attach: ; @$(MAKE) -s _term-bridge N=2; $(TMUX) attach -t pcmos-term2
+term2-read:   ; @$(MAKE) -s _term-bridge N=2; $(TMUX) capture-pane -p -t pcmos-term2
+term2-send:   ; @$(MAKE) -s _term-bridge N=2; $(TMUX) send-keys -t pcmos-term2 "$(CMD)" Enter
+term2-kill:   ; -$(TMUX) kill-session -t pcmos-term2 2>/dev/null
+
+terms-kill: term1-kill term2-kill
+
+# Internal: start the socat bridge for terminal N if not already running.
+# raw+echo=0+icanon=0 gives socat a transparent character-at-a-time pipe --
+# no host-side line buffering or local echo to fight with PC-MOS/PCTERM's
+# own handling of the line.
+_term-bridge:
+	@$(TMUX) has-session -t pcmos-term$(N) 2>/dev/null || \
+		( $(TMUX) new-session -d -s pcmos-term$(N) -x $(TMUX_COLS) -y $(TMUX_ROWS) \
+			'socat STDIO,raw,echo=0,icanon=0 UNIX-CONNECT:$(TERM$(N)_SOCK)' && \
+		  $(TMUX) set-option -t pcmos-term$(N) window-size manual )
 
 # Pixel-accurate screenshot of the guest's current display, taken straight
 # from the emulated VGA framebuffer via the QEMU monitor -- bypasses
